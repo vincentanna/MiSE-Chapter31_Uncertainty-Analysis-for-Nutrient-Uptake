@@ -1,0 +1,415 @@
+---
+title: "Bayesian Approach to Short Term Nutrient Addition Analysis"
+author: "Prepared by Anna E.S. Vincent"
+date: "2025-10-22"
+output: html_document
+---
+
+```{r Setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r Working directory and packages, message=FALSE}
+
+#clear environment and set working directory
+rm(list=ls())
+setwd("/Users/annavincent/Documents/MiSE") #UPDATE WORKING DIRECTORY
+getwd() #check that working directory is correct
+
+#load packages needed
+library(rstan)
+options(mc.cores = parallel::detectCores()) #run stan in parallel
+#library(shinystan)
+library(tidyverse)
+library(plyr)
+library(tidyr)
+library(tibble)
+library(lubridate)
+library(patchwork)
+library(broom)
+library(dplyr)
+library(data.table)
+library(grid)
+
+```
+
+#### Load nutrient data from short-term nutrient releases
+
+Two sample datasets are provided. The first dataset consists of four short-term ammonium (NH4) releases conducted in the same stream, facilitating an assessment of temporal variation that can occur in the same stream. The second dataset consists of four short-term NH4 releases, each conducted in a different stream. This second example allows one to asses among-stream variation.
+
+This code was prepared using NH4 as an example. It can be modified by substituting NH4 for another analyte, such as nitrate, soluble reactive phosphorus, gene copies, or others.
+
+```{r TEMPORAL VARIATION_sample data from four releases in the same stream, eval=FALSE, include=FALSE}
+#TEMPORAL VARIATION: sample data from n=4 releases in the same stream
+
+sample_dat <- read.csv("TEMPORAL VARIATION_Four sample NH4 releases in one stream.csv") #note: Q (m3/d), W (m), NH4 (ug/L) 
+
+#subtract the upstream station --> 10m from all stations so that upstream station becomes 0m
+sample_dat$stationcorr <- sample_dat$station-10 #"corr" = corrected
+
+#normalize and correct by subtracting background --> we want tracer NH4
+sample_dat$amm_corr <- sample_dat$plt_amm - sample_dat$bkd_amm #amm=ammonium
+
+#normalizing stations by dividing all by top station (0m)
+postammnorm <- sample_dat  %>% #norm = normalize
+  dplyr::select(group, amm_corr, stationcorr) %>%
+  dplyr::group_by(group) %>% #each individual release is given its own group number as an identifier 
+  dplyr::mutate(postammnorm = amm_corr / amm_corr[stationcorr==0])
+sample_dat$postammnorm <- postammnorm$postammnorm #add normalized column (postammnorm) to dataframe
+sample_dat$log.postammnorm <- log(sample_dat$postammnorm) #log transform postammnorm
+
+#"qwidth" is a new dataframe of Q and stream width, using piping (%>%) to generate mean Q and w for each stream, release
+qwidth <- sample_dat %>% dplyr::select(stream, group, Q, w, bkd_amm) %>%
+  group_by(stream, group) %>%
+    filter(row_number()==1)
+
+#the code below takes gathers first value of the Q term so that we have one for each group
+group_model1 <- sample_dat %>% dplyr::select(stream, group, Q, w) %>%
+  group_by(group) %>% 
+  filter(row_number()==1)
+
+group_model1$streamnum <- as.integer(as.factor(group_model1$stream))
+
+```
+
+```{r AMONG_STREAM VARIATION_sample data from four releases in four streams, include=TRUE}
+#AMONG-STREAM VARIATION: sample data from n=1 release in four different streams
+
+sample_dat <- read.csv("AMONG-STREAM VARIATION_One sample NH4 release in four different streams.csv") #note: Q (m3/d), W (m), NH4 (ug/L) 
+
+#subtract the upstream station --> 10m from all stations so that upstream station becomes 0m
+sample_dat$stationcorr <- sample_dat$station-10 #"corr" = corrected
+
+#normalize and correct by subtracting background --> we want tracer NH4
+sample_dat$amm_corr <- sample_dat$plt_amm - sample_dat$bkd_amm #amm=ammonium
+
+#normalizing stations by dividing all by top station (0m)
+postammnorm <- sample_dat  %>% #norm = normalize
+  dplyr::select(group, amm_corr, stationcorr) %>%
+  dplyr::group_by(group) %>% #each individual release is given its own group number as an idetifier 
+  dplyr::mutate(postammnorm = amm_corr / amm_corr[stationcorr==0])
+sample_dat$postammnorm <- postammnorm$postammnorm #add normalized column (postammnorm) to dataframe
+sample_dat$log.postammnorm <- log(sample_dat$postammnorm) #log transform postammnorm
+
+#"qwidth" is a new dataframe of Q and stream width, using piping (%>%) to generate mean Q and w for each stream, release
+qwidth <- sample_dat %>% dplyr::select(stream, group, Q, w, bkd_amm) %>%
+  group_by(stream, group) %>%
+    filter(row_number()==1)
+
+#the code below takes gathers first value of the Q term so that we have one for each group
+group_model1 <- sample_dat %>% dplyr::select(stream, group, Q, w) %>%
+  group_by(group) %>% 
+  filter(row_number()==1)
+
+group_model1$streamnum <- as.integer(as.factor(group_model1$stream))
+
+```
+
+#### Model Description
+
+We estimate variation in short-term nutrient releases using a 3-level (hierarchical) model. Error enters at three levels: 1) within a given release, 2) among releases for any one stream (i.e. variation in removal rate $k$), and 3) among streams. 
+
+The first level is
+ 
+$$A_{i,j} = A_0 \times e^{-k_j x} + \varepsilon_A$$
+$$\varepsilon_A \sim N(0,\sigma_A)$$
+Where $k_j$ is the per m decline in NH4 ($A$) as a function of distance ($x$) and is specific to a release. In this equation, $A_{i,j}$ represents the NH4 concentration at a given station ($i$) during a given release ($j$). It is based on NH4 concentration at the top station ($A_0$; which we used to normalize the release data for subsequent stations). We assume an exponential decline ($e$) and normally distributed errors (equation for $\varepsilon_A$).
+
+We use $k$ estimates to calculate uptake velocity $V_f$, so the middle level of the model estimates variation in $V_{f,j}$ , which is the variation in $V_f$ among releases ($j$), conducted within the same stream.
+
+$$V_{f,j,s}= V_{f,s} + \varepsilon_v$$
+
+$$ \varepsilon_v \sim N(0,\sigma_v)$$
+Lastly we model the among-stream variation in $V_{fs}$ as
+
+$$V_{f,s}= V_{f, mean} + \varepsilon_s$$
+$$ \varepsilon_s \sim N(0,\sigma_s)$$
+This final upper level of the model is generated regardless of whether or not you are running a single release in multiple streams (among-stream variation) or multiple releases in the same stream (temporal variation). This final term is interpreted only when assessing among-stream variation. 
+
+#### Run the model. Note: the Stan model should be in the same working directory, but in its own .stan file.
+
+Note: it may take a few minutes for the model to run!
+
+```{r Generate List of Data for Stan Model and Run Model, message=F, warning=F, results=FALSE}
+#Make a list of data for Stan to reference when running the model --> only need to run one of these!
+
+#First list corresponds to TEMPORAL VARIATION example: four releases in the same stream
+amdat <- list(N=length(sample_dat$amm_corr),
+            groupN=4, #four releases
+            siteN=1, #one stream
+            group=sample_dat$group,
+            amm=sample_dat$postammnorm,
+            stationcorr=sample_dat$stationcorr,
+            w=qwidth$w,
+            Q=qwidth$Q,
+            streamnum=group_model1$stream
+            )
+
+#Second list corresponds to AMONG-STREAM VARIATION example: one release in four different stream
+amdat <- list(N=length(sample_dat$amm_corr),
+            groupN=4, #four releases total
+            siteN=4, #four streams
+            group=sample_dat$group,
+            amm=sample_dat$postammnorm,
+            stationcorr=sample_dat$stationcorr,
+            w=qwidth$w,
+            Q=qwidth$Q,
+            streamnum=group_model1$stream
+            )
+
+#Run Stan model; chosen default 1000 iterations, can be modified as needed
+ammfit_int_full <- stan(file = "NH4_removal_stan_model.stan", data = amdat, iter = 1000, chains = 4) #This step might take a few minutes!
+
+```
+
+#### Look at output and then plot model fits.
+
+Start by extracting parameters from stanfit objects.
+
+```{r Print Model Results and Plot Output}
+
+print(ammfit_int_full) #prints full model output
+
+ammfit_int_full_sum <- summary(ammfit_int_full) #summary of model output, used later to extract logvf terms
+
+ksum_full <- summary(ammfit_int_full, pars = "k", probs = c(0.5))$summary
+A_naught_full <- summary(ammfit_int_full, pars = "A_naught", probs = c(0.5))$summary
+logvfsum_full <- summary(ammfit_int_full, pars = "logvf", probs = c(0.5))$summary
+
+#generate new dataframe of predicted ammonium concentrations (level 1 of model) from model output
+pred_full <- data.frame(group=sample_dat$group, stationcorr=sample_dat$stationcorr)
+pred_full$ammpred <- A_naught_full[1] * exp(-ksum_full[pred_full$group,1]*pred_full$stationcorr)
+
+#exponential decline plot comparing sample data and model simulation
+exp_plot <- ggplot(data=sample_dat, aes(y=postammnorm, x=stationcorr) ) + geom_point() + 
+  geom_line(data = pred_full, aes(y=ammpred, x=stationcorr)) +
+  theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                 panel.border = element_rect(colour = "black", fill=NA, size=1))+
+  xlab(expression(Station~(m)))+
+  ylab(expression(NH["4"]~""^"+"-N~(µg~L^{"-1"})))+
+  theme(
+    axis.title.y=element_text(size=12,color="black"),
+    axis.text.y=element_text(size=10,color="black"),
+    axis.title.x=element_text(size=12,color="black"),
+    axis.text.x=element_text(size=10,color="black"),
+    plot.title = element_text(size=12))+ 
+  facet_wrap(~group, ncol=4)+
+  theme(strip.text.x = element_text(size = 8, color = "black", face="bold"))+
+  theme(strip.background =element_rect(fill="white"))
+exp_plot
+
+#natural log plot comparing sample data and model simulation
+ln_plot <- ggplot(data=sample_dat, aes(y=log(postammnorm), x=stationcorr) ) + geom_point() + 
+  geom_line(data = pred_full, aes(y=log(ammpred), x=stationcorr)) +
+  theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                 panel.border = element_rect(colour = "black", fill=NA, size=1))+
+  xlab(expression(Station~(m)))+
+  ylab(expression(ln(NH["4"]~""^"+"-N)~(µg~L^{"-1"})))+
+  theme(
+    axis.title.y=element_text(size=12,color="black"),
+    axis.text.y=element_text(size=10,color="black"),
+    axis.title.x=element_text(size=12,color="black"),
+    axis.text.x=element_text(size=10,color="black"),
+    plot.title = element_text(size=12))+ 
+  facet_wrap(~group, ncol=4)+
+  theme(strip.text.x = element_text(size = 8, color = "black", face="bold"))+
+  theme(strip.background =element_rect(fill="white"))
+ln_plot
+
+```
+
+Extract model output
+
+```{r Generate summaries of Vf and k estimates}
+
+###_Vf summary
+model_fit <- rstan::extract(ammfit_int_full, pars=c("logvf")) #extract Vf values from ; these are LOGGED, need to exponentiate to get traditional Vf
+model_fit <- data.frame(model_fit) #create dataframe of Vf
+#transpose the model_fit dataframe and rename
+model_fit <- gather(model_fit, key = "parameter", value = "logvf", 
+       logvf.1, logvf.2, logvf.3, logvf.4)
+model_fit$group = rep(1:4, each=2000) #add group number to each observation
+model_fit$group <- as.character(model_fit$group) #make group a character (it corresponds to each release)
+model_fit$group = factor(model_fit$group, levels=c(1:4)) #change group character to factor
+model_fit$observation = rep(1:8000, each=1) #unique identifier for each observation to stitch observations 
+model_fit$vf <- exp(model_fit$logvf) #modeled LOG VF, need to exponentiate to get to Vf
+#generate summary table of Vf estimates (in m/d)
+nh4vf <- data.table(model_fit)
+nh4vf.summary <- nh4vf[,list(vf.mean=mean(vf, na.rm=TRUE), vf.sd=sd(vf, na.rm=TRUE), vf.count=length(vf)),by=c("group")]
+nh4vf.summary$vf.se <- nh4vf.summary$vf.sd/sqrt(nh4vf.summary$vf.count)
+
+###_K summary
+model_fit2 <- rstan::extract(ammfit_int_full, pars=c("k")) #extract k values
+model_fit2 <- data.frame(model_fit2) #create dataframe of Vf
+#transpose the model_fit2 dataframe and rename
+model_fit2 <- gather(model_fit2, key = "k_parameter", value = "k", 
+       k.1, k.2, k.3, k.4)
+model_fit2$group = rep(1:4, each=2000) #add group number to each observation
+model_fit2$group <- as.character(model_fit2$group) #make group a character (it corresponds to each release)
+model_fit2$group = factor(model_fit2$group, levels=c(1:4)) #change group character to factor
+model_fit2$observation = rep(1:8000, each=1) #unique identifier for each observation to stitch observations 
+#generate summary table of k estimates (in /m)
+nh4k <- data.table(model_fit2)
+nh4k.summary <- nh4k[,list(k.mean=mean(k, na.rm=TRUE), k.sd=sd(k, na.rm=TRUE), k.count=length(k)),
+             by=c("group")]
+nh4k.summary$k.se <- nh4k.summary$k.sd/sqrt(nh4k.summary$k.count)
+
+###_Stitch model iterations together
+iterations <- merge(
+  model_fit[, c("observation", "group", "vf")],
+  model_fit2[, c("observation", "k")],
+  by = "observation"
+)
+
+###_Uptake Length (Sw; m)
+iterations$Sw <- 1/iterations$k #Calculate Sw for each k estimate
+
+#plot Sw posterior distributions
+Sw.hist <- ggplot(iterations, aes(x=Sw, fill=group))+
+  geom_histogram(binwidth=0.5, color="black")+
+  theme_bw()+
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "black", fill = NA, size = 1))+
+  xlab(expression(NH["4"]~""^"+"-N~italic(S["w"])~(m)))+
+  ylab("Frequency")+
+  theme(legend.position = "right",
+    axis.title.y = element_text(size = 12, color = "black"),
+    axis.text.y = element_text(size = 10, color = "black"),
+    axis.title.x = element_text(size = 12, color = "black"),
+    axis.text.x = element_text(size = 10, color = "black"),
+    plot.title = element_text(size = 12))
+Sw.hist
+
+###_Aerial Uptake (U; mg/m2/d)
+qwidth$group <- as.factor(qwidth$group)
+iterations <- iterations %>%
+  left_join(qwidth %>% distinct(group, bkd_amm), by = "group")
+iterations$U <- iterations$vf * iterations$bkd_amm
+
+#plot U posterior distributions
+U.hist <- ggplot(iterations, aes(x=U, fill=group))+
+  geom_histogram(binwidth=0.5, color="black")+
+  theme_bw()+
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "black", fill = NA, size = 1))+
+  xlab(expression(NH["4"]~""^"+"-N~italic(U)~(mg~m^{"-2"}~d^{"-1"})))+
+  ylab("Frequency")+
+  theme(legend.position = "right",
+    axis.title.y = element_text(size = 12, color = "black"),
+    axis.text.y = element_text(size = 10, color = "black"),
+    axis.title.x = element_text(size = 12, color = "black"),
+    axis.text.x = element_text(size = 10, color = "black"),
+    plot.title = element_text(size = 12))
+U.hist
+
+```
+
+Exponentiate the expression to transform Vf estimates from log space into "normal" space. These regressions can be adjusted to account for experimental treatments.
+
+```{r Estimates for Vf in m/d, include=TRUE}
+
+#extract logvf[] terms from model output
+summ_mat <- ammfit_int_full_sum$summary #extract rows that contain "logvf" and get the "mean" column and convert into matrix
+#pull means from the logvf[] rows
+logvf_means <- summ_mat[grep("^logvf\\[", rownames(summ_mat)), "mean"]
+#print to ensure code ran correctly
+logvf_means
+
+#assign each one - this can be edited to account for total number of releases (groups) done
+logvf1 <- logvf_means["logvf[1]"]
+logvf2 <- logvf_means["logvf[2]"]
+logvf3 <- logvf_means["logvf[3]"]
+logvf4 <- logvf_means["logvf[4]"]
+
+#exponentiate to transform into "normal" space
+vf_group1 <- exp(logvf1)
+vf_group2 <- exp(logvf2)
+vf_group3 <- exp(logvf3)
+vf_group4 <- exp(logvf4)
+
+```
+
+#### Create plots to visualize distributions
+
+```{r Posterior Distribution Plots}
+
+k.postdist.plot <- ggplot(iterations, aes(x=group, y=k, fill=group))+
+   geom_violin()+
+   theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                    panel.border = element_rect(colour = "black", fill=NA, size=1))+
+   xlab("Release (Group)")+
+   ylab(expression(italic(k)~(m^{"-1"})))+
+   theme(legend.position = "none")+
+   theme(
+     axis.title.y=element_text(size=12,color="black"),
+     axis.text.y=element_text(size=10,color="black"),
+     #axis.title.x=element_text(size=12,color="black"),
+     #axis.text.x=element_text(size=10,color="black"),
+     #axis.title.y=element_blank(),
+     #axis.text.y=element_blank(),
+     axis.title.x=element_blank(),
+     axis.text.x=element_blank(),
+     plot.title = element_text(size=12)) 
+
+sw.postdist.plot <- ggplot(iterations, aes(x=group, y=Sw, fill=group))+
+   geom_violin()+
+   theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                    panel.border = element_rect(colour = "black", fill=NA, size=1))+
+   xlab("Release (Group)")+
+   ylab(expression(italic(S["w"])~(m)))+
+   theme(legend.position = "none")+
+   theme(
+     axis.title.y=element_text(size=12,color="black"),
+     axis.text.y=element_text(size=10,color="black"),
+     #axis.title.x=element_text(size=12,color="black"),
+     #axis.text.x=element_text(size=10,color="black"),
+     #axis.title.y=element_blank(),
+     #axis.text.y=element_blank(),
+     axis.title.x=element_blank(),
+     axis.text.x=element_blank(),
+     plot.title = element_text(size=12))
+
+vf.postdist.plot <- ggplot(iterations, aes(x=group, y=vf, fill=group))+
+   geom_violin()+
+   theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                    panel.border = element_rect(colour = "black", fill=NA, size=1))+
+   xlab("Release (Group)")+
+   ylab(expression(italic(V["f"])~(m~d^{"-1"})))+
+   theme(legend.position = "none")+
+   theme(
+     axis.title.y=element_text(size=12,color="black"),
+     axis.text.y=element_text(size=10,color="black"),
+     #axis.title.x=element_text(size=12,color="black"),
+     #axis.text.x=element_text(size=10,color="black"),
+     #axis.title.y=element_blank(),
+     #axis.text.y=element_blank(),
+     axis.title.x=element_blank(),
+     axis.text.x=element_blank(),
+     plot.title = element_text(size=12)) 
+
+u.postdist.plot <- ggplot(iterations, aes(x=group, y=U, fill=group))+
+   geom_violin()+
+   theme_bw()+theme(panel.grid.major = element_blank(), panel.grid.minor = element_blank(),
+                    panel.border = element_rect(colour = "black", fill=NA, size=1))+
+   xlab("Release (Group)")+
+   ylab(expression(italic(U)~(mg~m^{"-2"}~d^{"-1"})))+
+   theme(legend.position = "none")+
+   theme(
+     axis.title.y=element_text(size=12,color="black"),
+     axis.text.y=element_text(size=10,color="black"),
+     axis.title.x=element_text(size=12,color="black"),
+     axis.text.x=element_text(size=10,color="black"),
+     plot.title = element_text(size=12)) 
+ 
+Posterior_Dist_Plots <- k.postdist.plot / sw.postdist.plot / vf.postdist.plot / u.postdist.plot +
+  plot_annotation(title = expression("Posterior Distributions of NH"[4]^"+" * "-N Uptake Parameters"))
+
+Posterior_Dist_Plots
+
+```
+
+These scenarios can be adapted to account for experimental treatments and additional releases. See Vincent et al. 2025 in JGR: Biogeosciences (DOI: https://doi.org/10.1029/2024JG008259) for an example that applied light and biofilm colonization treatments to examine the primacy of NH4 removal in small headwater streams.
